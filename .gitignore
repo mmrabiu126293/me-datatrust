@@ -6,3 +6,4 @@ venv/
 .next/
 artifacts/
 cache/backend/.venv/
+smart-contracts/cache/
