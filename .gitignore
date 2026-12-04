@@ -5,4 +5,4 @@ __pycache__/
 venv/
 .next/
 artifacts/
-cache/
+cache/backend/.venv/
