@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ME DataTrust</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+    .box { border: 1px solid #8884; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+    code { word-break: break-all; }
+    .ok { color: #1a7f37; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>ME DataTrust</h1>
+  <p>Choose a CSV or JSON file. Its SHA-256 is computed in your browser. The file is not uploaded anywhere.</p>
+
+  <div class="box">
+    <input type="file" id="file" accept=".csv,.json">
+    <p>File: <span id="name">none</span></p>
+    <p>SHA-256: <code id="hash">-</code></p>
+    <p id="check"></p>
+  </div>
+
+  <script>
+    const EXPECTED_SAMPLE = "00ba12b3c729f0b1b4c8df49a4be2e405476191d0e3898bd726c82b9dd34951b";
+
+    async function sha256Hex(buffer) {
+      const digest = await crypto.subtle.digest("SHA-256", buffer);
+      return Array.from(new Uint8Array(digest))
+        .map(b => b.toString(16).padStart(2, "0")).join("");
+    }
+
+    document.getElementById("file").addEventListener("change", async (e) => {
+      const f = e.target.files[0];
+      if (!f) return;
+      const hex = await sha256Hex(await f.arrayBuffer());
+      document.getElementById("name").textContent = f.name + " (" + f.size + " bytes)";
+      document.getElementById("hash").textContent = hex;
+      document.getElementById("check").innerHTML = (f.name === "sample.csv")
+        ? (hex === EXPECTED_SAMPLE
+            ? '<span class="ok">Matches the Python hash.</span>'
+            : "Does not match the Python hash for sample.csv.")
+        : "";
+    });
+  </script>
+</body>
+</html>
