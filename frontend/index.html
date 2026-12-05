@@ -7,23 +7,37 @@
   <style>
     body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
     .box { border: 1px solid #8884; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
-    code { word-break: break-all; }
+    code { word-break: break-all; font-size: 0.85rem; }
     .ok { color: #1a7f37; font-weight: 600; }
+    .bad { color: #b42318; font-weight: 600; }
+    td { padding: 0.15rem 1rem 0.15rem 0; }
   </style>
 </head>
 <body>
   <h1>ME DataTrust</h1>
-  <p>Choose a CSV or JSON file. Its SHA-256 is computed in your browser. The file is not uploaded anywhere.</p>
+  <p>Choose a CSV or JSON file. Its SHA-256 is computed in your browser. The file is sent only to this
+  computer (localhost) to run the quality check.</p>
 
   <div class="box">
+    <h3>1. Dataset</h3>
     <input type="file" id="file" accept=".csv,.json">
     <p>File: <span id="name">none</span></p>
-    <p>SHA-256: <code id="hash">-</code></p>
-    <p id="check"></p>
+    <p>Dataset SHA-256: <code id="hash">-</code></p>
+    <p id="sample"></p>
+  </div>
+
+  <div class="box">
+    <h3>2. Quality report</h3>
+    <p id="status">Waiting for a file.</p>
+    <table id="summary"></table>
+    <p>Report SHA-256: <code id="rhash">-</code></p>
+    <p id="consistency"></p>
+    <p><a id="download" style="display:none">Save report.json</a></p>
   </div>
 
   <script>
     const EXPECTED_SAMPLE = "00ba12b3c729f0b1b4c8df49a4be2e405476191d0e3898bd726c82b9dd34951b";
+    const $ = (id) => document.getElementById(id);
 
     async function sha256Hex(buffer) {
       const digest = await crypto.subtle.digest("SHA-256", buffer);
@@ -31,17 +45,87 @@
         .map(b => b.toString(16).padStart(2, "0")).join("");
     }
 
-    document.getElementById("file").addEventListener("change", async (e) => {
+    function setMessage(el, text, cls) {
+      el.textContent = text;
+      el.className = cls || "";
+    }
+
+    function addRow(table, label, value) {
+      const tr = document.createElement("tr");
+      const a = document.createElement("td");
+      const b = document.createElement("td");
+      a.textContent = label;
+      b.textContent = value;
+      tr.append(a, b);
+      table.appendChild(tr);
+    }
+
+    function resetReport() {
+      $("summary").replaceChildren();
+      $("rhash").textContent = "-";
+      $("consistency").textContent = "";
+      $("download").style.display = "none";
+    }
+
+    $("file").addEventListener("change", async (e) => {
       const f = e.target.files[0];
       if (!f) return;
-      const hex = await sha256Hex(await f.arrayBuffer());
-      document.getElementById("name").textContent = f.name + " (" + f.size + " bytes)";
-      document.getElementById("hash").textContent = hex;
-      document.getElementById("check").innerHTML = (f.name === "sample.csv")
-        ? (hex === EXPECTED_SAMPLE
-            ? '<span class="ok">Matches the Python hash.</span>'
-            : "Does not match the Python hash for sample.csv.")
-        : "";
+      resetReport();
+      $("sample").textContent = "";
+
+      const buf = await f.arrayBuffer();
+      const hex = await sha256Hex(buf);
+      $("name").textContent = f.name + " (" + f.size + " bytes)";
+      $("hash").textContent = hex;
+      if (f.name === "sample.csv") {
+        setMessage($("sample"),
+          hex === EXPECTED_SAMPLE ? "Matches the Python hash." : "Does not match the Python hash for sample.csv.",
+          hex === EXPECTED_SAMPLE ? "ok" : "bad");
+      }
+
+      setMessage($("status"), "Running quality check...");
+      try {
+        const res = await fetch("/analyze", {
+          method: "POST",
+          headers: { "X-File-Name": encodeURIComponent(f.name) },
+          body: buf,
+        });
+        const repBuf = await res.arrayBuffer();
+        const text = new TextDecoder().decode(repBuf);
+        if (!res.ok) {
+          let msg = "Server error";
+          try { msg = JSON.parse(text).error || msg; } catch (_) {}
+          throw new Error(msg);
+        }
+        const report = JSON.parse(text);
+        const repHash = await sha256Hex(repBuf);
+
+        setMessage($("status"), "Quality check complete.", "ok");
+        const t = $("summary");
+        addRow(t, "Rows", report.rows);
+        addRow(t, "Duplicate rows", report.duplicate_rows);
+        addRow(t, "Missing values", report.missing_total);
+        const a = report.anomaly_check;
+        addRow(t, "Anomalous rows",
+          a.status === "done" ? a.anomalous_rows + (a.anomalous_rows ? " (row " + a.anomalous_row_indexes.join(", ") + ")" : "")
+                              : "skipped (" + a.reason + ")");
+        $("rhash").textContent = repHash;
+
+        const sameData = report.dataset_sha256 === hex;
+        const sameHeader = res.headers.get("X-Report-SHA256") === repHash;
+        setMessage($("consistency"),
+          sameData && sameHeader
+            ? "Consistent: the report was made from exactly the file you hashed."
+            : "Warning: the report does not match the file or its hash.",
+          sameData && sameHeader ? "ok" : "bad");
+
+        const link = $("download");
+        link.href = URL.createObjectURL(new Blob([repBuf], { type: "application/json" }));
+        link.download = "report.json";
+        link.style.display = "inline";
+      } catch (err) {
+        setMessage($("status"), "Could not run the quality check: " + err.message, "bad");
+      }
     });
   </script>
 </body>
