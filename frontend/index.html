@@ -10,13 +10,25 @@
     code { word-break: break-all; font-size: 0.85rem; }
     .ok { color: #1a7f37; font-weight: 600; }
     .bad { color: #b42318; font-weight: 600; }
+    .warn { color: #b54708; font-weight: 600; }
     td { padding: 0.15rem 1rem 0.15rem 0; }
+    input[type=text] { width: 100%; padding: 0.4rem; box-sizing: border-box; }
+    button { padding: 0.45rem 0.9rem; margin: 0.25rem 0.5rem 0.25rem 0; cursor: pointer; }
+    .result { font-size: 1.3rem; margin: 0.5rem 0; }
   </style>
 </head>
 <body>
   <h1>ME DataTrust</h1>
-  <p>Choose a CSV or JSON file. Its SHA-256 is computed in your browser. The file is sent only to this
-  computer (localhost) to run the quality check.</p>
+  <p>Prove a dataset and its quality report were not changed after you registered them.
+  Files are hashed in your browser. The file goes only to this computer (localhost) for the quality check.</p>
+
+  <div class="box">
+    <h3>0. Wallet and network</h3>
+    <p id="netinfo">Loading network settings...</p>
+    <button id="connect">Connect wallet</button>
+    <button id="switchnet">Switch wallet to this network</button>
+    <p id="walletstatus">Not connected. (Verifying a file does not need a wallet.)</p>
+  </div>
 
   <div class="box">
     <h3>1. Dataset</h3>
@@ -35,29 +47,44 @@
     <p><a id="download" style="display:none">Save report.json</a></p>
   </div>
 
+  <div class="box">
+    <h3>3. Register on the blockchain</h3>
+    <p>Give the dataset a name. The same name is needed later to verify it.</p>
+    <input type="text" id="dsname" placeholder="for example: ngo-health-survey-2026" maxlength="120">
+    <p><button id="register">Register dataset and report</button></p>
+    <p id="regstatus"></p>
+  </div>
+
+  <div class="box">
+    <h3>4. Verify</h3>
+    <p>Choose the file in box 1 and type its registered name above. Optionally choose the saved report.json:</p>
+    <input type="file" id="reportFile" accept=".json">
+    <p id="reportFileHash"></p>
+    <p><button id="verify">Verify</button></p>
+    <div class="result" id="verdict"></div>
+    <p id="verifydetail"></p>
+  </div>
+
+  <script src="/vendor/ethers.umd.min.js"></script>
   <script>
     const EXPECTED_SAMPLE = "00ba12b3c729f0b1b4c8df49a4be2e405476191d0e3898bd726c82b9dd34951b";
     const $ = (id) => document.getElementById(id);
+    const state = { datasetHash: null, reportHash: null, reportFileHash: null };
+    let ABI = null, DEPLOY = null, signer = null, account = null;
+
+    function setMessage(el, text, cls) { el.textContent = text; el.className = cls || ""; }
 
     async function sha256Hex(buffer) {
       const digest = await crypto.subtle.digest("SHA-256", buffer);
-      return Array.from(new Uint8Array(digest))
-        .map(b => b.toString(16).padStart(2, "0")).join("");
-    }
-
-    function setMessage(el, text, cls) {
-      el.textContent = text;
-      el.className = cls || "";
+      return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, "0")).join("");
     }
 
     function addRow(table, label, value) {
       const tr = document.createElement("tr");
       const a = document.createElement("td");
       const b = document.createElement("td");
-      a.textContent = label;
-      b.textContent = value;
-      tr.append(a, b);
-      table.appendChild(tr);
+      a.textContent = label; b.textContent = value;
+      tr.append(a, b); table.appendChild(tr);
     }
 
     function resetReport() {
@@ -65,16 +92,106 @@
       $("rhash").textContent = "-";
       $("consistency").textContent = "";
       $("download").style.display = "none";
+      state.reportHash = null;
     }
 
+    // ---------- network settings ----------
+    async function loadConfig() {
+      try {
+        const [a, d] = await Promise.all([fetch("/contract-abi.json"), fetch("/deployment.json")]);
+        if (!a.ok || !d.ok) throw new Error("contract-abi.json or deployment.json is missing");
+        ABI = await a.json();
+        DEPLOY = await d.json();
+        setMessage($("netinfo"),
+          "Contract " + DEPLOY.address + " on network '" + DEPLOY.network + "' (chain ID " + DEPLOY.chainId + ").");
+      } catch (err) {
+        setMessage($("netinfo"), "No deployment found: " + err.message + ". Deploy the contract first.", "bad");
+      }
+    }
+
+    function walletOrExplain() {
+      if (!window.ethereum) {
+        setMessage($("walletstatus"), "No browser wallet found. Install MetaMask in Chrome, then reload this page.", "bad");
+        return false;
+      }
+      return true;
+    }
+
+    async function switchNetwork() {
+      if (!DEPLOY || !walletOrExplain()) return false;
+      const chainIdHex = "0x" + Number(DEPLOY.chainId).toString(16);
+      try {
+        await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: chainIdHex }] });
+      } catch (e) {
+        const code = e && (e.code || (e.data && e.data.originalError && e.data.originalError.code));
+        if (code === 4902 || code === -32603) {
+          await window.ethereum.request({
+            method: "wallet_addEthereumChain",
+            params: [{
+              chainId: chainIdHex,
+              chainName: "DataTrust " + DEPLOY.network,
+              rpcUrls: [DEPLOY.rpcUrl],
+              nativeCurrency: { name: DEPLOY.chainId === 400 ? "MEC" : "Ether", symbol: DEPLOY.chainId === 400 ? "MEC" : "ETH", decimals: 18 },
+            }],
+          });
+        } else { throw e; }
+      }
+      return true;
+    }
+
+    async function connect() {
+      if (!DEPLOY || !walletOrExplain()) return;
+      try {
+        await switchNetwork();
+        const provider = new ethers.BrowserProvider(window.ethereum);
+        await provider.send("eth_requestAccounts", []);
+        signer = await provider.getSigner();
+        account = await signer.getAddress();
+        const net = await provider.getNetwork();
+        const right = Number(net.chainId) === Number(DEPLOY.chainId);
+        setMessage($("walletstatus"),
+          "Connected: " + account + " (chain " + net.chainId + ")" + (right ? "" : ". Wrong network: click 'Switch wallet to this network'."),
+          right ? "ok" : "warn");
+      } catch (err) {
+        setMessage($("walletstatus"), "Could not connect: " + (err.shortMessage || err.message), "bad");
+      }
+    }
+
+    async function writeContract() {
+      const provider = new ethers.BrowserProvider(window.ethereum);   // fresh provider avoids stale network errors
+      const net = await provider.getNetwork();
+      if (Number(net.chainId) !== Number(DEPLOY.chainId)) throw new Error("Wallet is on chain " + net.chainId + ", expected " + DEPLOY.chainId + ". Click 'Switch wallet to this network'.");
+      const s = await provider.getSigner();
+      return new ethers.Contract(DEPLOY.address, ABI, s);
+    }
+
+    async function readContract() {
+      let provider = new ethers.JsonRpcProvider(DEPLOY.rpcUrl);
+      if (window.ethereum && account) {
+        const bp = new ethers.BrowserProvider(window.ethereum);
+        const net = await bp.getNetwork();
+        if (Number(net.chainId) === Number(DEPLOY.chainId)) provider = bp;
+      }
+      return new ethers.Contract(DEPLOY.address, ABI, provider);
+    }
+
+    function datasetId() {
+      const name = $("dsname").value.trim();
+      if (!name) throw new Error("Type the dataset name first.");
+      return ethers.id(name);   // keccak256 of the name, 32 bytes
+    }
+
+    // ---------- file selection ----------
     $("file").addEventListener("change", async (e) => {
       const f = e.target.files[0];
       if (!f) return;
       resetReport();
       $("sample").textContent = "";
+      setMessage($("verdict"), ""); $("verifydetail").textContent = "";
 
       const buf = await f.arrayBuffer();
       const hex = await sha256Hex(buf);
+      state.datasetHash = hex;
       $("name").textContent = f.name + " (" + f.size + " bytes)";
       $("hash").textContent = hex;
       if (f.name === "sample.csv") {
@@ -85,11 +202,7 @@
 
       setMessage($("status"), "Running quality check...");
       try {
-        const res = await fetch("/analyze", {
-          method: "POST",
-          headers: { "X-File-Name": encodeURIComponent(f.name) },
-          body: buf,
-        });
+        const res = await fetch("/analyze", { method: "POST", headers: { "X-File-Name": encodeURIComponent(f.name) }, body: buf });
         const repBuf = await res.arrayBuffer();
         const text = new TextDecoder().decode(repBuf);
         if (!res.ok) {
@@ -114,10 +227,10 @@
         const sameData = report.dataset_sha256 === hex;
         const sameHeader = res.headers.get("X-Report-SHA256") === repHash;
         setMessage($("consistency"),
-          sameData && sameHeader
-            ? "Consistent: the report was made from exactly the file you hashed."
-            : "Warning: the report does not match the file or its hash.",
+          sameData && sameHeader ? "Consistent: the report was made from exactly the file you hashed."
+                                 : "Warning: the report does not match the file or its hash.",
           sameData && sameHeader ? "ok" : "bad");
+        if (sameData && sameHeader) state.reportHash = repHash;
 
         const link = $("download");
         link.href = URL.createObjectURL(new Blob([repBuf], { type: "application/json" }));
@@ -127,6 +240,76 @@
         setMessage($("status"), "Could not run the quality check: " + err.message, "bad");
       }
     });
+
+    $("reportFile").addEventListener("change", async (e) => {
+      const f = e.target.files[0];
+      if (!f) { state.reportFileHash = null; $("reportFileHash").textContent = ""; return; }
+      state.reportFileHash = await sha256Hex(await f.arrayBuffer());
+      $("reportFileHash").textContent = "Report file SHA-256: " + state.reportFileHash;
+    });
+
+    // ---------- register ----------
+    $("register").addEventListener("click", async () => {
+      const out = $("regstatus");
+      try {
+        if (!DEPLOY) throw new Error("No deployment found.");
+        if (!state.datasetHash || !state.reportHash) throw new Error("Choose a file and wait for the quality check to finish first.");
+        if (!account) throw new Error("Connect your wallet first.");
+        const id = datasetId();
+        const c = await writeContract();
+        if (await c.isRegistered(id)) throw new Error("That name is already registered. Choose a different name.");
+        setMessage(out, "Confirm the transaction in your wallet...");
+        const tx = await c.registerDataset(id, "0x" + state.datasetHash, "0x" + state.reportHash);
+        setMessage(out, "Sent. Transaction: " + tx.hash + " . Waiting for confirmation...");
+        const receipt = await tx.wait();
+        setMessage(out, "Registered. Transaction " + tx.hash + " in block " + receipt.blockNumber + ".", "ok");
+      } catch (err) {
+        setMessage(out, "Not registered: " + (err.shortMessage || err.reason || err.message), "bad");
+      }
+    });
+
+    // ---------- verify ----------
+    $("verify").addEventListener("click", async () => {
+      const verdict = $("verdict"), detail = $("verifydetail");
+      setMessage(verdict, ""); detail.textContent = "";
+      try {
+        if (!DEPLOY) throw new Error("No deployment found.");
+        if (!state.datasetHash) throw new Error("Choose the file in box 1 first.");
+        const id = datasetId();
+        const c = await readContract();
+
+        if (!(await c.isRegistered(id))) {
+          setMessage(verdict, "NOT REGISTERED", "warn");
+          detail.textContent = "No dataset is registered under that name on this network.";
+          return;
+        }
+        const same = await c.verifyDataset(id, "0x" + state.datasetHash);
+        const rec = await c.getDataset(id);
+        let text = "Registered by " + rec.owner + " on " + new Date(Number(rec.timestamp) * 1000).toUTCString() + ". ";
+
+        if (state.reportFileHash) {
+          const repOk = await c.verifyReport(id, "0x" + state.reportFileHash);
+          text += repOk ? "The report file matches the registered report." : "The report file does NOT match the registered report.";
+        } else {
+          text += "Report not checked (no report file chosen).";
+        }
+        setMessage(verdict, same ? "VERIFIED" : "MODIFIED", same ? "ok" : "bad");
+        detail.textContent = same
+          ? text
+          : "The file differs from what was registered under this name. " + text;
+      } catch (err) {
+        setMessage(verdict, "Could not verify", "bad");
+        detail.textContent = err.shortMessage || err.reason || err.message;
+      }
+    });
+
+    $("connect").addEventListener("click", connect);
+    $("switchnet").addEventListener("click", async () => {
+      try { await switchNetwork(); setMessage($("walletstatus"), "Network switched. Click 'Connect wallet' if not connected yet."); }
+      catch (err) { setMessage($("walletstatus"), "Could not switch: " + (err.shortMessage || err.message), "bad"); }
+    });
+
+    loadConfig();
   </script>
 </body>
 </html>
