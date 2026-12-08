@@ -57,7 +57,7 @@
 
   <div class="box">
     <h3>4. Verify</h3>
-    <p>Choose the file in box 1 and type its registered name above. Optionally choose the saved report.json:</p>
+    <p>Choose the dataset in box 1 and type its registered name in box 3. Optionally choose the <b>saved report (report.json, not the dataset)</b> here to check the report too:</p>
     <input type="file" id="reportFile" accept=".json">
     <p id="reportFileHash"></p>
     <p><button id="verify">Verify</button></p>
@@ -69,6 +69,16 @@
   <script>
     const EXPECTED_SAMPLE = "00ba12b3c729f0b1b4c8df49a4be2e405476191d0e3898bd726c82b9dd34951b";
     const $ = (id) => document.getElementById(id);
+
+    // Pick MetaMask even if other wallets (Binance, etc.) are installed (EIP-6963)
+    const announced = [];
+    window.addEventListener("eip6963:announceProvider", (e) => announced.push(e.detail));
+    window.dispatchEvent(new Event("eip6963:requestProvider"));
+    function getEth() {
+      const mm = announced.find(p => p.info && p.info.rdns === "io.metamask");
+      if (mm) return mm.provider;
+      return window.ethereum || null;
+    }
     const state = { datasetHash: null, reportHash: null, reportFileHash: null };
     let ABI = null, DEPLOY = null, signer = null, account = null;
 
@@ -110,7 +120,7 @@
     }
 
     function walletOrExplain() {
-      if (!window.ethereum) {
+      if (!getEth()) {
         setMessage($("walletstatus"), "No browser wallet found. Install MetaMask in Chrome, then reload this page.", "bad");
         return false;
       }
@@ -121,11 +131,11 @@
       if (!DEPLOY || !walletOrExplain()) return false;
       const chainIdHex = "0x" + Number(DEPLOY.chainId).toString(16);
       try {
-        await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: chainIdHex }] });
+        await getEth().request({ method: "wallet_switchEthereumChain", params: [{ chainId: chainIdHex }] });
       } catch (e) {
         const code = e && (e.code || (e.data && e.data.originalError && e.data.originalError.code));
         if (code === 4902 || code === -32603) {
-          await window.ethereum.request({
+          await getEth().request({
             method: "wallet_addEthereumChain",
             params: [{
               chainId: chainIdHex,
@@ -143,7 +153,7 @@
       if (!DEPLOY || !walletOrExplain()) return;
       try {
         await switchNetwork();
-        const provider = new ethers.BrowserProvider(window.ethereum);
+        const provider = new ethers.BrowserProvider(getEth());
         await provider.send("eth_requestAccounts", []);
         signer = await provider.getSigner();
         account = await signer.getAddress();
@@ -158,7 +168,7 @@
     }
 
     async function writeContract() {
-      const provider = new ethers.BrowserProvider(window.ethereum);   // fresh provider avoids stale network errors
+      const provider = new ethers.BrowserProvider(getEth());   // fresh provider avoids stale network errors
       const net = await provider.getNetwork();
       if (Number(net.chainId) !== Number(DEPLOY.chainId)) throw new Error("Wallet is on chain " + net.chainId + ", expected " + DEPLOY.chainId + ". Click 'Switch wallet to this network'.");
       const s = await provider.getSigner();
@@ -167,8 +177,8 @@
 
     async function readContract() {
       let provider = new ethers.JsonRpcProvider(DEPLOY.rpcUrl);
-      if (window.ethereum && account) {
-        const bp = new ethers.BrowserProvider(window.ethereum);
+      if (getEth() && account) {
+        const bp = new ethers.BrowserProvider(getEth());
         const net = await bp.getNetwork();
         if (Number(net.chainId) === Number(DEPLOY.chainId)) provider = bp;
       }
@@ -243,9 +253,22 @@
 
     $("reportFile").addEventListener("change", async (e) => {
       const f = e.target.files[0];
-      if (!f) { state.reportFileHash = null; $("reportFileHash").textContent = ""; return; }
-      state.reportFileHash = await sha256Hex(await f.arrayBuffer());
-      $("reportFileHash").textContent = "Report file SHA-256: " + state.reportFileHash;
+      const out = $("reportFileHash");
+      state.reportFileHash = null;
+      if (!f) { setMessage(out, ""); return; }
+      const buf = await f.arrayBuffer();
+      let ok = false;
+      try {
+        const r = JSON.parse(new TextDecoder().decode(buf));
+        ok = !!r && typeof r === "object" && typeof r.dataset_sha256 === "string" && "anomaly_check" in r;
+      } catch (_) {}
+      if (!ok) {
+        setMessage(out, "This does not look like a quality report. Choose the report.json saved from box 2, not the dataset.", "bad");
+        e.target.value = "";
+        return;
+      }
+      state.reportFileHash = await sha256Hex(buf);
+      setMessage(out, "Report file SHA-256: " + state.reportFileHash, "");
     });
 
     // ---------- register ----------
