@@ -204,11 +204,6 @@
       state.datasetHash = hex;
       $("name").textContent = f.name + " (" + f.size + " bytes)";
       $("hash").textContent = hex;
-      if (f.name === "sample.csv") {
-        setMessage($("sample"),
-          hex === EXPECTED_SAMPLE ? "Matches the Python hash." : "Does not match the Python hash for sample.csv.",
-          hex === EXPECTED_SAMPLE ? "ok" : "bad");
-      }
 
       setMessage($("status"), "Running quality check...");
       try {
