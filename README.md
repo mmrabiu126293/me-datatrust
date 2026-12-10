@@ -1,7 +1,7 @@
 # ME DataTrust
 
 Tamper-evident registry for datasets and their data-quality reports.
-Built solo by Team Real Technologies for MetaEarth Hackathon 2026: HARBOR (track: AI & Trust Infrastructure).
+Built by Team Real Technologies for MetaEarth Hackathon 2026: HARBOR (track: AI & Trust Infrastructure).
 
 ## The problem
 
